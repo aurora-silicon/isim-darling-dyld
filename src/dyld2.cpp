@@ -5837,7 +5837,11 @@ static inline bool simTSDPair(uint32_t a, uint32_t b, uint32_t* rt)
 	if ( (a & DYLD_A64_MRS_MASK) != DYLD_A64_MRS_TPIDRRO_EL0 )
 		return false;
 	*rt = a & 0x1F;
-	return (b & 0xFFFFFC00u) == 0x927DF000u && (b & 0x1F) == *rt && ((b >> 5) & 0x1F) == *rt; // and Xt, Xt, #~7
+	// and Xt, Xt, #mask where mask is ones from bit 3 up to at least bit 47 (#~7, or #0xfffffffffff8
+	// to also drop the top byte): N=1, immr=61, imms=44..60. The native slot holds a plain pointer.
+	uint32_t imms = (b >> 10) & 0x3F;
+	return (b & 0xFFFF0000u) == 0x927D0000u && imms >= 44 && imms <= 60
+		&& (b & 0x1F) == *rt && ((b >> 5) & 0x1F) == *rt;
 }
 
 static inline bool simCPUPair(uint32_t a, uint32_t b, uint32_t* rd)
