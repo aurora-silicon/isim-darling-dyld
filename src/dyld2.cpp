@@ -6104,6 +6104,45 @@ static void* simMmap(void* addr, size_t len, int prot, int flags, int fd, off_t 
 	simPatchSites(result, len, prot, sSimSites, n);
 	return result;
 }
+
+// dyld_sim matches paths against the install names of the loaded images: for every image it
+// rejects, JustInTimeLoader::matchesPath parses the dylib's load commands again, and with a B&I
+// simulator cache every cache dylib's loader takes that path (see dyld_sim_names.h). Its install
+// name call is replaced by simInstallName, which memoizes the names of cache dylibs per process.
+#include "dyld_sim_names.h"
+
+static struct dyld_sim_name_slot sSimInstallNames[DYLD_SIM_NAME_SLOTS];
+static dyld_sim_loader_header_fn sSimLoaderHeader;
+static dyld_sim_install_name_fn sSimHeaderInstallName;
+
+static struct dyld_sim_cstring simInstallName(const void* loader, const void* state)
+{
+	return dyld_sim_install_name(sSimInstallNames, sSimLoaderHeader, sSimHeaderInstallName, loader, state);
+}
+
+// After dyld_sim is mapped and before it runs: replace the call site if dyld_sim is the known build.
+static void simMemoizeInstallNames(uintptr_t loadAddress, uintptr_t preferredLoadAddress, uintptr_t textSize, int textProt)
+{
+	uintptr_t header = 0, name = 0;
+	uintptr_t fn = dyld_sim_find_matches_path(loadAddress, preferredLoadAddress, &header, &name);
+	if ( fn == 0 )
+		return;
+	sSimLoaderHeader = (dyld_sim_loader_header_fn)header;
+	sSimHeaderInstallName = (dyld_sim_install_name_fn)name;
+	const uintptr_t kPage = 0x4000; // a multiple of the 4K and 16K Linux page sizes
+	uintptr_t site = fn + DYLD_SIM_MATCHES_PATH_HEADER_BL;
+	uintptr_t lo = site & ~(kPage - 1);
+	uintptr_t hi = (site + 16 + kPage - 1) & ~(kPage - 1);
+	if ( lo < loadAddress )
+		lo = loadAddress;
+	if ( hi > loadAddress + textSize )
+		hi = loadAddress + textSize;
+	if ( site + 16 > hi || ::mprotect((void*)lo, hi - lo, PROT_READ | PROT_WRITE) != 0 )
+		return;
+	if ( dyld_sim_patch_matches_path(fn, (uint64_t)(uintptr_t)&simInstallName) )
+		sys_icache_invalidate((void*)site, 16);
+	::mprotect((void*)lo, hi - lo, textProt);
+}
 #endif
 
 static const SyscallHelpers sSysCalls = {
@@ -6364,6 +6403,10 @@ static const char* useSimulatorDyld(int fd, const macho_header* mainExecutableMH
 		cmd = (const struct load_command*)(((char*)cmd)+cmd->cmdsize);
 	}
 	close(fd);
+
+#if defined(DARLING) && __arm64__
+	simMemoizeInstallNames(loadAddress, preferredLoadAddress, firstSeg->filesize, firstSeg->initprot & (PROT_READ | PROT_WRITE | PROT_EXEC));
+#endif
 
 	// Walk newly mapped dyld_sim load commands to find entry point
 	uintptr_t entry = 0;
