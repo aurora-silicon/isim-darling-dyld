@@ -6080,6 +6080,36 @@ static void simStoreTSDRecord(const uint8_t uuid[16], uint64_t fileOffset, uint6
 		::unlink(tmp);
 }
 
+// Darling's libsystem_kernel, libsystem_platform and libsystem_pthread replace the simulator cache's
+// copies of the macOS host dylibs, so dyld_sim counts three overridden cache dylibs in every process
+// and dyld_shared_cache_some_image_overridden() returns true. libswiftCore then scans the conformance
+// records of every cache image instead of using the cache's conformance tables, and libobjc rescans
+// every category list. The API is changed to count only overrides beyond those three (see
+// dyld_sim_overrides.h); dyld_sim's own cache patching still sees every override.
+#include "dyld_sim_overrides.h"
+
+// After dyld_sim is mapped and before it runs: patch the API if dyld_sim is the known build.
+static void simIgnoreHostLibsystemOverrides(uintptr_t loadAddress, uintptr_t preferredLoadAddress, uintptr_t textSize, int textProt)
+{
+	uintptr_t fn = dyld_sim_ovr_find_api(loadAddress, preferredLoadAddress);
+	if ( fn == 0 )
+		return;
+	const uintptr_t kPage = 0x4000; // a multiple of the 4K and 16K Linux page sizes
+	uintptr_t first = fn + DYLD_SIM_OVR_LOG_CMP;
+	uintptr_t last = fn + DYLD_SIM_OVR_RESULT_CSET + 4;
+	uintptr_t lo = first & ~(kPage - 1);
+	uintptr_t hi = (last + kPage - 1) & ~(kPage - 1);
+	if ( lo < loadAddress )
+		lo = loadAddress;
+	if ( hi > loadAddress + textSize )
+		hi = loadAddress + textSize;
+	if ( last > hi || ::mprotect((void*)lo, hi - lo, PROT_READ | PROT_WRITE) != 0 )
+		return;
+	dyld_sim_ovr_patch_api(fn);
+	sys_icache_invalidate((void*)first, last - first);
+	::mprotect((void*)lo, hi - lo, textProt);
+}
+
 static void* simMmap(void* addr, size_t len, int prot, int flags, int fd, off_t offset)
 {
 	void* result = ::mmap(addr, len, prot, flags, fd, offset);
@@ -6423,6 +6453,10 @@ static const char* useSimulatorDyld(int fd, const macho_header* mainExecutableMH
 #if __arm64e__
 	// It's necessary to sign the entry pointer.
 	entry = (uint64_t)__builtin_ptrauth_sign_unauthenticated((void*)entry, ptrauth_key_asia, 0);
+#endif
+
+#if defined(DARLING) && __arm64__
+	simIgnoreHostLibsystemOverrides(loadAddress, preferredLoadAddress, firstSeg->filesize, firstSeg->initprot & (PROT_READ | PROT_WRITE | PROT_EXEC));
 #endif
 
 	// notify debugger that dyld_sim is loaded
